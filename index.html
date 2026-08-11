@@ -1,0 +1,2275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Duck Defender: Arcade Shooting Challenge</title>
+<meta name="description" content="A fun arcade duck shooting game. Shoot the ducks, rack up your score, and survive the quack attack!">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Fredoka+One&family=Nunito:wght@400;700;900&family=Baloo+2:wght@600;700;800&display=swap');
+
+  *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: #87CEEB;
+    background: linear-gradient(180deg, #5baadf 0%, #87CEEB 40%, #a8dff0 100%);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    overflow: hidden;
+    font-family: 'Nunito', sans-serif;
+  }
+
+  #gameContainer {
+    position: relative;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
+
+  canvas {
+    display: block;
+    border: 4px solid rgba(255, 255, 255, 0.5);
+    box-shadow:
+      0 8px 32px rgba(0, 0, 0, 0.18),
+      0 2px 8px rgba(0, 0, 0, 0.12);
+    border-radius: 12px;
+  }
+</style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="gameCanvas"></canvas>
+</div>
+
+<script>
+// ============================================================
+//  DUCK DEFENDER: ARCADE SHOOTING CHALLENGE
+// ============================================================
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// Polyfill for roundRect (older browsers)
+if (!ctx.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    if (typeof r === 'number') r = [r, r, r, r];
+    const [tl, tr, br, bl] = r;
+    this.moveTo(x + tl, y);
+    this.lineTo(x + w - tr, y);
+    this.quadraticCurveTo(x + w, y, x + w, y + tr);
+    this.lineTo(x + w, y + h - br);
+    this.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
+    this.lineTo(x + bl, y + h);
+    this.quadraticCurveTo(x, y + h, x, y + h - bl);
+    this.lineTo(x, y + tl);
+    this.quadraticCurveTo(x, y, x + tl, y);
+    this.closePath();
+    return this;
+  };
+}
+
+// --- Canvas sizing (much larger) ---
+const BASE_W = 1200;
+const BASE_H = 750;
+canvas.width = BASE_W;
+canvas.height = BASE_H;
+
+function resizeCanvas() {
+  const maxW = window.innerWidth * 0.92;
+  const maxH = window.innerHeight * 0.88;
+  const scale = Math.min(maxW / BASE_W, maxH / BASE_H);
+  canvas.style.width = (BASE_W * scale) + 'px';
+  canvas.style.height = (BASE_H * scale) + 'px';
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// Pause button hitbox (top-right, shared by drawHUD and the click handler)
+const PAUSE_BTN = { w: 84, h: 84, margin: 24, y: 20 };
+PAUSE_BTN.x = BASE_W - PAUSE_BTN.margin - PAUSE_BTN.w;
+
+// ============================================================
+//  GAME STATE
+// ============================================================
+
+const STATE = { MENU: 0, PLAYING: 1, PAUSED: 2, GAMEOVER: 3 };
+let gameState = STATE.MENU;
+let statePrePause = STATE.PLAYING; // state to return to when unpausing
+
+let score, level, lives, enemySpeed, spawnRate, spawnTimer;
+let player, bullets, enemies, particles, popups;
+let lastTime, screenFlash, levelUpMsg, invulnTimer;
+let shootCooldown;
+
+// Ammo / reload
+const MAG_SIZE = 10;
+let ammo, reloading, reloadTimer;
+const RELOAD_TIME = 1.1;
+
+// Level thresholds
+const LEVEL_THRESHOLDS = [0, 100, 250, 450, 700, 1000, 1400, 1900, 2500, 3200];
+
+// Background image for menu
+const menuBgImg = new Image();
+menuBgImg.src = 'background_image.png';
+let menuBgLoaded = false;
+menuBgImg.onload = () => { menuBgLoaded = true; };
+
+// Logo image for menu (replaces the drawn "DUCK DEFENDER" title text)
+const menuLogoImg = new Image();
+menuLogoImg.src = 'logo.png';
+let menuLogoLoaded = false;
+menuLogoImg.onload = () => { menuLogoLoaded = true; };
+
+// Background image for the gameplay screen (replaces the hand-drawn scene)
+const gameplayBgImg = new Image();
+gameplayBgImg.src = 'screen_bg2.png';
+let gameplayBgLoaded = false;
+gameplayBgImg.onload = () => { gameplayBgLoaded = true; };
+
+// Duck sprite sheet (replaces the hand-drawn duck enemies). It's a single
+// 1254x1254 sheet with four color families, each with several flight poses
+// used as wing-flap animation frames — pre-measured (see BIRD_SPRITE_FRAMES).
+const birdSpriteImg = new Image();
+birdSpriteImg.src = 'birds-1.gif';
+let birdSpriteLoaded = false;
+birdSpriteImg.onload = () => { birdSpriteLoaded = true; };
+
+// Player sprite: the duck-hunter, gun raised and firing (replaces the
+// hand-drawn hunter figure). Portrait image (1024x1536) on a transparent
+// background — see PLAYER_IMG_* below for how it's sized/anchored.
+const playerImg = new Image();
+playerImg.src = 'gun_shoot.png';
+let playerImgLoaded = false;
+playerImg.onload = () => { playerImgLoaded = true; };
+
+const BIRD_SPRITE_FRAMES = {
+  white: [{ x: 1060, y: 25, w: 168, h: 210 }, { x: 199, y: 59, w: 164, h: 155 }, { x: 556, y: 65, w: 164, h: 146 }, { x: 393, y: 75, w: 149, h: 133 }, { x: 15, y: 77, w: 188, h: 134 }, { x: 887, y: 86, w: 149, h: 149 }, { x: 757, y: 104, w: 122, h: 110 }, { x: 1022, y: 242, w: 197, h: 179 }, { x: 40, y: 830, w: 95, h: 109 }, { x: 167, y: 831, w: 157, h: 103 }, { x: 824, y: 865, w: 75, h: 71 }, { x: 50, y: 978, w: 272, h: 213 }],
+  yellow: [{ x: 540, y: 272, w: 126, h: 126 }, { x: 222, y: 273, w: 111, h: 113 }, { x: 47, y: 275, w: 124, h: 112 }, { x: 371, y: 280, w: 139, h: 110 }, { x: 734, y: 299, w: 115, h: 95 }, { x: 894, y: 316, w: 112, h: 113 }, { x: 442, y: 851, w: 124, h: 83 }, { x: 937, y: 853, w: 75, h: 82 }, { x: 337, y: 862, w: 84, h: 68 }, { x: 1038, y: 882, w: 72, h: 66 }, { x: 398, y: 998, w: 185, h: 174 }],
+  red: [{ x: 1021, y: 419, w: 205, h: 209 }, { x: 35, y: 440, w: 168, h: 133 }, { x: 243, y: 442, w: 126, h: 129 }, { x: 428, y: 463, w: 189, h: 124 }, { x: 859, y: 490, w: 124, h: 131 }, { x: 658, y: 500, w: 161, h: 106 }, { x: 585, y: 851, w: 104, h: 83 }, { x: 722, y: 872, w: 76, h: 68 }, { x: 724, y: 1011, w: 161, h: 187 }],
+  blue: [{ x: 1023, y: 604, w: 206, h: 216 }, { x: 22, y: 660, w: 184, h: 133 }, { x: 238, y: 668, w: 139, h: 123 }, { x: 437, y: 672, w: 164, h: 113 }, { x: 623, y: 693, w: 133, h: 92 }, { x: 832, y: 694, w: 124, h: 112 }, { x: 1105, y: 854, w: 100, h: 85 }, { x: 1021, y: 998, w: 159, h: 194 }],
+};
+
+// ============================================================
+//  AUDIO (Web Audio API — simple synth sounds)
+// ============================================================
+
+let audioCtx = null;
+
+function ensureAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}
+
+function playSound(type) {
+  try {
+    ensureAudio();
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    if (type === 'shoot') {
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(600, now);
+      osc.frequency.exponentialRampToValueAtTime(200, now + 0.07);
+      gain.gain.setValueAtTime(0.1, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      osc.start(now);
+      osc.stop(now + 0.09);
+    } else if (type === 'hit') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(500, now);
+      osc.frequency.exponentialRampToValueAtTime(150, now + 0.1);
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+      osc.start(now);
+      osc.stop(now + 0.13);
+    } else if (type === 'destroy') {
+      // Quack-like sound
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(800, now);
+      osc.frequency.exponentialRampToValueAtTime(200, now + 0.12);
+      gain.gain.setValueAtTime(0.1, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      osc.start(now);
+      osc.stop(now + 0.15);
+    } else if (type === 'gameover') {
+      // 3-note descending conclusion jingle
+      osc.disconnect();
+      gain.disconnect();
+      const notes = [392, 330, 196]; // G4 → E4 → G3 descending
+      const durations = [0.25, 0.25, 0.6];
+      let t = now;
+      for (let i = 0; i < notes.length; i++) {
+        const o = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        o.connect(g);
+        g.connect(audioCtx.destination);
+        o.type = i < 2 ? 'triangle' : 'sawtooth';
+        o.frequency.setValueAtTime(notes[i], t);
+        if (i === 2) o.frequency.exponentialRampToValueAtTime(100, t + durations[i]);
+        g.gain.setValueAtTime(0.15, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + durations[i]);
+        o.start(t);
+        o.stop(t + durations[i]);
+        t += durations[i] * 0.8;
+      }
+    }
+  } catch (e) { /* audio not critical */ }
+}
+
+// ============================================================
+//  INPUT
+// ============================================================
+
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (['Space', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.code)) {
+    e.preventDefault();
+  }
+  // State transitions
+  if (e.code === 'Space') {
+    if (gameState === STATE.MENU) { startGame(); }
+    else if (gameState === STATE.GAMEOVER) { startGame(); }
+  }
+  if (e.code === 'Escape' || e.code === 'KeyP') {
+    if (gameState === STATE.PLAYING) { togglePause(); }
+    else if (gameState === STATE.PAUSED) { togglePause(); }
+  }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// Convert a mouse event's client coords into BASE_W x BASE_H canvas space
+function canvasToBase(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = BASE_W / rect.width;
+  const scaleY = BASE_H / rect.height;
+  return { x: (e.clientX - rect.left) * scaleX, y: (e.clientY - rect.top) * scaleY };
+}
+
+// Menu hover tracking (BASE_W x BASE_H space; -1 when the pointer is off-canvas)
+let menuMouseX = -1, menuMouseY = -1;
+canvas.addEventListener('mousemove', e => {
+  const p = canvasToBase(e);
+  menuMouseX = p.x;
+  menuMouseY = p.y;
+});
+canvas.addEventListener('mouseleave', () => { menuMouseX = -1; menuMouseY = -1; });
+
+// Canvas click handler
+canvas.addEventListener('click', e => {
+  const { x: mx, y: my } = canvasToBase(e);
+
+  if (gameState === STATE.MENU) {
+    // Start Game button area
+    const bx = 55, by = 330, bw = 460, bh = 96;
+    if (mx >= bx && mx <= bx + bw && my >= by && my <= by + bh) {
+      startGame();
+    }
+  } else if (gameState === STATE.GAMEOVER) {
+    // Restart button area
+    const bx = BASE_W / 2 - 110, by = BASE_H / 2 + 70, bw = 220, bh = 50;
+    if (mx >= bx && mx <= bx + bw && my >= by && my <= by + bh) {
+      startGame();
+    }
+  } else if (gameState === STATE.PLAYING || gameState === STATE.PAUSED) {
+    // Pause button (top-right)
+    const b = PAUSE_BTN;
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+      togglePause();
+    }
+  }
+});
+
+// ============================================================
+//  BACKGROUND SCENE — painted farm illustration (screen_bg2.png)
+// ============================================================
+
+function drawBackground() {
+  if (gameplayBgLoaded) {
+    // Cover-fit: crop the image to the canvas aspect ratio so it fills
+    // the frame edge-to-edge with no distortion or letterboxing.
+    const imgRatio = gameplayBgImg.width / gameplayBgImg.height;
+    const canvasRatio = BASE_W / BASE_H;
+    let sx = 0, sy = 0, sw = gameplayBgImg.width, sh = gameplayBgImg.height;
+    if (imgRatio > canvasRatio) {
+      sw = gameplayBgImg.height * canvasRatio;
+      sx = (gameplayBgImg.width - sw) / 2;
+    } else {
+      sh = gameplayBgImg.width / canvasRatio;
+      sy = (gameplayBgImg.height - sh) / 2;
+    }
+    ctx.drawImage(gameplayBgImg, sx, sy, sw, sh, 0, 0, BASE_W, BASE_H);
+  } else {
+    // Brief fallback while the image loads
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, BASE_H);
+    skyGrad.addColorStop(0, '#4a9ede');
+    skyGrad.addColorStop(1, '#d4f0d4');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, BASE_W, BASE_H);
+  }
+}
+
+// ============================================================
+//  PLAYER (Hunter/Shooter)
+// ============================================================
+
+function createPlayer() {
+  return {
+    x: BASE_W / 2,
+    y: BASE_H - 55,
+    w: 30,
+    h: 40,
+    speed: 340,
+    glowPhase: 0,
+    flashTimer: 0,
+  };
+}
+
+function updatePlayer(dt) {
+  const p = player;
+  if (keys['ArrowLeft'] || keys['KeyA']) p.x -= p.speed * dt;
+  if (keys['ArrowRight'] || keys['KeyD']) p.x += p.speed * dt;
+  // Boundaries
+  p.x = Math.max(p.w / 2 + 10, Math.min(BASE_W - p.w / 2 - 10, p.x));
+  p.glowPhase += dt * 5;
+  if (p.flashTimer > 0) p.flashTimer -= dt;
+  if (invulnTimer > 0) invulnTimer -= dt;
+
+  // Shooting
+  if (shootCooldown > 0) shootCooldown -= dt;
+  if (keys['Space'] && shootCooldown <= 0 && !reloading && ammo > 0 && gameState === STATE.PLAYING) {
+    fireBullet();
+    ammo--;
+    if (ammo <= 0) startReload();
+    shootCooldown = 0.15;
+  }
+}
+
+// Visual is drawn larger than the collision box so the duck-hunter reads
+// clearly against the sky without changing hit detection, which still uses
+// player.w/player.h exactly as before.
+//
+// The sprite (gun_shoot.png, 1024x1536) is anchored by its feet so it plants
+// on the ground at the player's position, and PLAYER_GUN_TIP_D{X,Y} locates
+// the muzzle within that sprite (measured from the source art) so bullets
+// and the extra firing flash originate from the barrel instead of dead
+// center.
+const PLAYER_IMG_ASPECT = 1024 / 1536;
+const PLAYER_IMG_H = 220; // on-screen display height — big & dominant per UI spec
+const PLAYER_IMG_W = PLAYER_IMG_H * PLAYER_IMG_ASPECT;
+const PLAYER_FOOT_OFFSET_Y = 40; // feet sit this far below player.y (ground anchor — independent of sprite size)
+// Muzzle location as a fraction of the sprite's own box (measured on the
+// source art), converted to a world-space offset from player.x/y so it
+// scales automatically with PLAYER_IMG_H/W.
+const PLAYER_GUN_TIP_FX = 0.8125;
+const PLAYER_GUN_TIP_FY = 0.151;
+const PLAYER_GUN_TIP_DX = (PLAYER_GUN_TIP_FX - 0.5) * PLAYER_IMG_W;
+const PLAYER_GUN_TIP_DY = PLAYER_FOOT_OFFSET_Y + PLAYER_IMG_H * (PLAYER_GUN_TIP_FY - 1);
+
+function drawPlayerPlaceholder() {
+  const p = player;
+  const PLAYER_VS = 1.7;
+  const x = p.x;
+  const y = p.y;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(PLAYER_VS, PLAYER_VS);
+
+  // Coat (brown, arcade-hunter style)
+  const coatGrad = ctx.createLinearGradient(0, -10, 0, 20);
+  coatGrad.addColorStop(0, '#7a5230');
+  coatGrad.addColorStop(1, '#5a3c20');
+  ctx.fillStyle = coatGrad;
+  ctx.beginPath();
+  ctx.ellipse(0, 4, 14, 18, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Coat lapels
+  ctx.fillStyle = '#4a3018';
+  ctx.beginPath();
+  ctx.moveTo(-8, -6);
+  ctx.lineTo(0, 5);
+  ctx.lineTo(8, -6);
+  ctx.lineTo(8, -1);
+  ctx.lineTo(0, 9);
+  ctx.lineTo(-8, -1);
+  ctx.closePath();
+  ctx.fill();
+
+  // Duck head (cream face)
+  ctx.fillStyle = '#FFE9A8';
+  ctx.beginPath();
+  ctx.arc(0, -18, 11, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Bill
+  ctx.fillStyle = '#FF8C1A';
+  ctx.beginPath();
+  ctx.ellipse(0, -12.5, 8, 4.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#c96a0f';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(-6, -12.5); ctx.lineTo(6, -12.5);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // Hat
+  ctx.fillStyle = '#8B4513';
+  ctx.beginPath();
+  ctx.ellipse(0, -24, 14, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(-8, -34, 16, 12);
+  ctx.fillStyle = '#6d3410';
+  ctx.fillRect(-8, -24, 16, 3);
+
+  // Eyes
+  ctx.fillStyle = '#2a2a2a';
+  ctx.beginPath();
+  ctx.arc(-4, -19, 1.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(4, -19, 1.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Gun (pointing up)
+  ctx.fillStyle = '#4a4a4a';
+  ctx.fillRect(-2, -30, 4, -18);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.fillRect(-1, -46, 1.2, 15);
+  ctx.fillStyle = '#6d4c2a';
+  ctx.fillRect(-3, -10, 6, 12);
+
+  // Boots
+  ctx.fillStyle = '#3f2a15';
+  ctx.fillRect(-10, 18, 8, 6);
+  ctx.fillRect(2, 18, 8, 6);
+
+  ctx.restore();
+}
+
+function drawPlayer() {
+  const p = player;
+  const flashing = invulnTimer > 0 && Math.floor(invulnTimer * 10) % 2 === 0;
+  const x = p.x;
+  const y = p.y;
+
+  ctx.save();
+  if (flashing) ctx.globalAlpha = 0.4;
+
+  if (playerImgLoaded) {
+    const drawX = x - PLAYER_IMG_W / 2;
+    const drawY = (y + PLAYER_FOOT_OFFSET_Y) - PLAYER_IMG_H;
+    ctx.drawImage(playerImg, drawX, drawY, PLAYER_IMG_W, PLAYER_IMG_H);
+  } else {
+    drawPlayerPlaceholder();
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // Muzzle flash (drawn in world space at the gun-tip position) — layers an
+  // extra pulse on top of the flash baked into the sprite for firing juice.
+  if (p.flashTimer > 0) {
+    const fa = p.flashTimer / 0.06;
+    const mx = x + PLAYER_GUN_TIP_DX, my = y + PLAYER_GUN_TIP_DY;
+    ctx.globalAlpha = fa * 0.9;
+    ctx.fillStyle = '#ffdd44';
+    ctx.beginPath();
+    ctx.arc(mx, my, 8 * fa, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(mx, my, 4 * fa, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ============================================================
+//  AMMO / RELOAD
+// ============================================================
+
+function startReload() {
+  reloading = true;
+  reloadTimer = RELOAD_TIME;
+}
+
+function updateAmmo(dt) {
+  if (reloading) {
+    reloadTimer -= dt;
+    if (reloadTimer <= 0) {
+      reloading = false;
+      ammo = MAG_SIZE;
+    }
+  }
+}
+
+// ============================================================
+//  BULLETS (Pellets)
+// ============================================================
+
+function fireBullet() {
+  bullets.push({
+    x: player.x + PLAYER_GUN_TIP_DX,
+    y: player.y + PLAYER_GUN_TIP_DY,
+    w: 5,
+    h: 8,
+    speed: 600,
+  });
+  player.flashTimer = 0.06;
+  playSound('shoot');
+}
+
+function updateBullets(dt) {
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    bullets[i].y -= bullets[i].speed * dt;
+    if (bullets[i].y + bullets[i].h < 0) bullets.splice(i, 1);
+  }
+}
+
+function drawBullets() {
+  for (const b of bullets) {
+    // Glowing trail behind the projectile
+    const trailGrad = ctx.createLinearGradient(b.x, b.y, b.x, b.y + 22);
+    trailGrad.addColorStop(0, 'rgba(255, 211, 61, 0)');
+    trailGrad.addColorStop(1, 'rgba(255, 157, 28, 0.55)');
+    ctx.strokeStyle = trailGrad;
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y + 22);
+    ctx.lineTo(b.x, b.y + 2);
+    ctx.stroke();
+
+    // Gold/orange projectile with glow
+    ctx.shadowColor = '#FF9D1C';
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = '#FF9D1C';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#FFD33D';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#FFF4B0';
+    ctx.beginPath();
+    ctx.arc(b.x - 0.8, b.y - 0.8, 1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ============================================================
+//  CROSSHAIR (follows the pointer; purely a visual aim reticle —
+//  actual shots always fire straight up from the player, unchanged)
+// ============================================================
+
+function drawCrosshair() {
+  if (menuMouseX < 0 || menuMouseY < 0) return;
+  const cx = menuMouseX, cy = menuMouseY;
+  const r = 22;
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(20, 20, 20, 0.55)';
+  ctx.lineWidth = 4.5;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.stroke();
+  const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+  for (const [dx, dy] of dirs) {
+    ctx.beginPath();
+    ctx.moveTo(cx + dx * (r + 4), cy + dy * (r + 4));
+    ctx.lineTo(cx + dx * (r - 8), cy + dy * (r - 8));
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = '#FFF6E0';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.stroke();
+  for (const [dx, dy] of dirs) {
+    ctx.beginPath();
+    ctx.moveTo(cx + dx * (r + 4), cy + dy * (r + 4));
+    ctx.lineTo(cx + dx * (r - 8), cy + dy * (r - 8));
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = '#E84B2A';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  ctx.lineWidth = 1;
+}
+
+// ============================================================
+//  DUCKS (Enemies) — two visual families:
+//   'white'  — the main aggressive attacker (angry brow, bigger wings)
+//   'yellow' — smaller, friendlier-looking secondary duck
+//  Difficulty (hp/speed/points/hitbox) is driven by `type` exactly as
+//  before; `family`/`visualScale` are purely cosmetic and never affect
+//  collision math, so difficulty is unchanged.
+//
+//  Per UI spec: birds render small (the player duck is the big, dominant
+//  one) — target on-screen height in px, by sprite color family.
+// ============================================================
+
+const BIRD_TARGET_PX = {
+  white: [40, 60],
+  yellow: [35, 50],
+  red: [35, 50],
+  blue: [35, 50],
+};
+
+function spawnEnemy() {
+  const rand = Math.random();
+  let type, hp, pts, size, speed;
+  const speedMult = enemySpeed;
+
+  if (rand < 0.15 && level >= 2) {
+    // Fast duck
+    type = 'fast'; hp = 1; pts = 20;
+    size = 22; speed = (140 + Math.random() * 50) * speedMult;
+  } else if (rand < 0.30 && level >= 3) {
+    // Tough duck
+    type = 'tough'; hp = 3; pts = 30;
+    size = 28; speed = (65 + Math.random() * 25) * speedMult;
+  } else {
+    // Normal duck
+    type = 'normal'; hp = 1; pts = 10;
+    size = 24; speed = (85 + Math.random() * 35) * speedMult;
+  }
+
+  // Visual family (sprite color) — cosmetic only, see note above. Four
+  // sprite colors from birds-1.gif give extra variety on top of the three
+  // gameplay types.
+  let family;
+  if (type === 'fast') {
+    family = 'yellow';
+  } else if (type === 'tough') {
+    family = Math.random() < 0.5 ? 'red' : 'blue';
+  } else {
+    const families = ['white', 'yellow', 'red', 'blue'];
+    family = families[Math.floor(Math.random() * families.length)];
+  }
+
+  // On-screen size, per UI spec (birds stay small so the player duck reads
+  // as dominant): each family has its own target rendered height in px;
+  // visualScale is back-solved so drawDuck's targetH lands in that range
+  // regardless of the type's collision `size`.
+  const [pxLo, pxHi] = BIRD_TARGET_PX[family];
+  const targetPx = pxLo + Math.random() * (pxHi - pxLo);
+  const visualScale = targetPx / (size * 2.1);
+
+  enemies.push({
+    x: Math.random() * (BASE_W - 80) + 40,
+    y: -size * 2,
+    type, hp, pts, size, speed, family, visualScale,
+    phase: Math.random() * Math.PI * 2,
+    wingPhase: Math.random() * Math.PI * 2,
+    flapSpeed: 9 + Math.random() * 7,       // each duck flaps at its own rate
+    driftAmp: 16 + Math.random() * 24,      // subtle organic side-to-side sway
+    driftFreq: 1.1 + Math.random() * 1.3,
+    vx: (Math.random() - 0.5) * 30,         // gentle constant diagonal drift
+    tilt: 0,
+  });
+}
+
+function updateEnemies(dt) {
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnEnemy();
+    spawnTimer = spawnRate;
+  }
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    e.y += e.speed * dt;
+    e.x += e.vx * dt + Math.sin(e.phase * e.driftFreq) * e.driftAmp * dt;
+    e.phase += dt * 3;
+    e.wingPhase += dt * e.flapSpeed;
+    e.tilt = Math.max(-0.35, Math.min(0.35, e.vx / 60)) + Math.sin(e.phase * 1.3) * 0.1;
+    if (e.y > BASE_H + 50) enemies.splice(i, 1);
+  }
+}
+
+// Minimal placeholder used only in the brief window before birds-1.gif has
+// finished loading (it starts loading at script init, so in practice this
+// almost never renders).
+function drawDuckPlaceholder(e) {
+  const r = e.size * e.visualScale * 0.6;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.fillStyle = e.family === 'white' ? '#fff' : e.family === 'yellow' ? '#FFD54A'
+    : e.family === 'red' ? '#E5473A' : '#4A7FE5';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, r, r * 0.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawDuck(e) {
+  const frames = BIRD_SPRITE_FRAMES[e.family];
+  if (!birdSpriteLoaded || !frames) {
+    drawDuckPlaceholder(e);
+    return;
+  }
+
+  // Cycle through the family's flight poses as wingPhase advances — each
+  // duck flaps at its own rate (flapSpeed, set in spawnEnemy), and since
+  // frames are scaled to a fixed height while keeping their own aspect
+  // ratio, the wingspan naturally widens/narrows frame-to-frame like a flap.
+  const idx = Math.floor((e.wingPhase / (Math.PI * 2)) * frames.length);
+  const f = frames[((idx % frames.length) + frames.length) % frames.length];
+
+  const targetH = e.size * e.visualScale * 2.1; // visual only — e.size still drives collision
+  const scale = targetH / f.h;
+  const drawW = f.w * scale, drawH = f.h * scale;
+
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.rotate(e.tilt);
+  ctx.drawImage(birdSpriteImg, f.x, f.y, f.w, f.h, -drawW / 2, -drawH / 2, drawW, drawH);
+
+  // Tough duck indicator: outline glow ring
+  if (e.type === 'tough') {
+    ctx.strokeStyle = 'rgba(255, 140, 0, 0.55)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, drawW * 0.55, drawH * 0.55, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+  // Fast duck indicator: speed lines trailing behind
+  if (e.type === 'fast') {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(-drawW * 0.3 - i * 6, -drawH * 0.25 - i * 3);
+      ctx.lineTo(-drawW * 0.3 - i * 6, drawH * 0.15 - i * 3);
+      ctx.stroke();
+    }
+    ctx.lineWidth = 1;
+  }
+
+  ctx.restore();
+}
+
+function drawEnemies() {
+  for (const e of enemies) drawDuck(e);
+}
+
+// ============================================================
+//  SCORE POPUPS ("+10" floating text on a kill)
+// ============================================================
+
+function spawnPopup(x, y, text) {
+  popups.push({ x, y, text, life: 0.6, maxLife: 0.6 });
+}
+
+function updatePopups(dt) {
+  for (let i = popups.length - 1; i >= 0; i--) {
+    const p = popups[i];
+    p.life -= dt;
+    p.y -= 45 * dt; // slow upward float, ~30-50px over its lifetime
+    if (p.life <= 0) popups.splice(i, 1);
+  }
+}
+
+function drawPopups() {
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const p of popups) {
+    const a = Math.max(0, p.life / p.maxLife);
+    ctx.globalAlpha = a;
+    ctx.font = '800 20px "Baloo 2", "Fredoka One", cursive';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
+    ctx.lineWidth = 3;
+    ctx.strokeText(p.text, p.x, p.y);
+    ctx.fillStyle = '#FFD447';
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 1;
+}
+
+// ============================================================
+//  PARTICLES (Feathers & Puffs)
+// ============================================================
+
+// `palette` is an array of colors to scatter; a single color string also
+// works (treated as a one-color palette). Defaults to the classic feather mix.
+function spawnParticles(x, y, palette, count) {
+  const featherColors = Array.isArray(palette) ? palette
+    : (typeof palette === 'string' ? [palette]
+    : ['#FFD700', '#FFC107', '#FF9800', '#FFEB3B', '#fff', '#FFE0B2']);
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 80 + Math.random() * 160;
+    const lifespan = 0.35 + Math.random() * 0.35;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 30,
+      life: lifespan,
+      maxLife: lifespan,
+      size: 3 + Math.random() * 4,
+      color: featherColors[Math.floor(Math.random() * featherColors.length)],
+      rotation: Math.random() * Math.PI * 2,
+      rotSpeed: (Math.random() - 0.5) * 10,
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 120 * dt; // gravity
+    p.rotation += p.rotSpeed * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const a = Math.max(0, p.life / p.maxLife);
+    const s = p.size * (0.5 + a * 0.5);
+    ctx.globalAlpha = a;
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rotation);
+    ctx.fillStyle = p.color;
+    // Feather-like ellipse
+    ctx.beginPath();
+    ctx.ellipse(0, 0, s, s * 0.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ============================================================
+//  COLLISION DETECTION
+// ============================================================
+
+function checkCollisions() {
+  // Bullets vs enemies
+  for (let bi = bullets.length - 1; bi >= 0; bi--) {
+    const b = bullets[bi];
+    for (let ei = enemies.length - 1; ei >= 0; ei--) {
+      const e = enemies[ei];
+      const hs = e.size + 4;
+      if (b.x > e.x - hs && b.x < e.x + hs &&
+          b.y < e.y + hs && b.y + b.h > e.y - hs) {
+        // Hit!
+        e.hp--;
+        bullets.splice(bi, 1);
+        if (e.hp <= 0) {
+          score += e.pts;
+          // Family-matched feathers + a few orange sparks (no gore, family-friendly)
+          const FEATHER_PALETTES = {
+            white: ['#FFFFFF', '#F1F3F5', '#FFE9A8', '#FF9D1C', '#FFC62A'],
+            yellow: ['#FFD54A', '#FFC62A', '#FFF3CF', '#FF9D1C', '#FFE16A'],
+            red: ['#E54B3C', '#FF7A5C', '#FFF3CF', '#FF9D1C', '#C93A2C'],
+            blue: ['#4A7FE5', '#7CA6F0', '#FFF3CF', '#FF9D1C', '#3560B8'],
+          };
+          spawnParticles(e.x, e.y, FEATHER_PALETTES[e.family] || FEATHER_PALETTES.white, 12);
+          spawnPopup(e.x, e.y - e.size, `+${e.pts}`);
+          enemies.splice(ei, 1);
+          screenFlash = 0.04;
+          playSound('destroy');
+        } else {
+          spawnParticles(b.x, b.y, '#fff', 4);
+          playSound('hit');
+        }
+        break;
+      }
+    }
+  }
+
+  // Enemies vs player
+  if (invulnTimer > 0) return;
+  const p = player;
+  for (let ei = enemies.length - 1; ei >= 0; ei--) {
+    const e = enemies[ei];
+    const dx = p.x - e.x;
+    const dy = p.y - e.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < p.w / 2 + e.size) {
+      // Player hit
+      lives--;
+      enemies.splice(ei, 1);
+      spawnParticles(p.x, p.y, '#ff6b6b', 12);
+      invulnTimer = 1.5;
+      screenFlash = 0.08;
+      playSound('hit');
+      if (lives <= 0) {
+        gameState = STATE.GAMEOVER;
+        playSound('gameover');
+      }
+      break;
+    }
+  }
+}
+
+// ============================================================
+//  LEVEL PROGRESSION
+// ============================================================
+
+function checkLevel() {
+  let newLevel = 1;
+  for (let i = LEVEL_THRESHOLDS.length - 1; i >= 0; i--) {
+    if (score >= LEVEL_THRESHOLDS[i]) { newLevel = i + 1; break; }
+  }
+  if (newLevel > level) {
+    level = newLevel;
+    enemySpeed = 1 + (level - 1) * 0.12;
+    spawnRate = Math.max(0.35, 1.2 - (level - 1) * 0.08);
+    levelUpMsg = 2.5;
+  }
+}
+
+// ============================================================
+//  SCREEN FLASH
+// ============================================================
+
+function drawScreenFlash(dt) {
+  if (screenFlash > 0) {
+    ctx.globalAlpha = screenFlash * 4;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, BASE_W, BASE_H);
+    ctx.globalAlpha = 1;
+    screenFlash -= dt;
+  }
+}
+
+// ============================================================
+//  HUD — dark-navy arcade panel family (Score / Level / Ammo),
+//  duck-head lives indicator, and the Pause button.
+// ============================================================
+
+// Shared navy HUD panel: gradient fill, dark outer + muted blue inner
+// border, and a soft drop shadow with a subtle top bevel highlight.
+function drawHudPanel(x, y, w, h, r) {
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 4;
+  const grad = ctx.createLinearGradient(x, y, x, y + h);
+  grad.addColorStop(0, '#102D56');
+  grad.addColorStop(0.5, '#092344');
+  grad.addColorStop(1, '#061A34');
+  ctx.fillStyle = grad;
+  roundRectPath(x, y, w, h, r);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  roundRectPath(x, y, w, h, r);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y + 0.5); ctx.lineTo(x + w - r, y + 0.5);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.strokeStyle = '#071426';
+  ctx.lineWidth = 2.5;
+  roundRectPath(x, y, w, h, r);
+  ctx.stroke();
+  ctx.strokeStyle = '#536982';
+  ctx.lineWidth = 1.5;
+  roundRectPath(x + 2, y + 2, w - 4, h - 4, r - 2);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+
+// A gold title + large cream arcade-number value, both centered on cx.
+function drawHudValue(cx, titleY, valueY, title, value) {
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = '800 22px "Baloo 2", "Fredoka One", cursive';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+  ctx.shadowBlur = 2;
+  ctx.shadowOffsetY = 2;
+  ctx.fillStyle = '#FFD84A';
+  ctx.fillText(title, cx, titleY);
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+
+  ctx.font = '900 38px "Baloo 2", "Fredoka One", cursive';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.lineWidth = 3;
+  ctx.strokeText(value, cx, valueY);
+  ctx.fillStyle = '#F5F4E9';
+  ctx.fillText(value, cx, valueY);
+  ctx.lineWidth = 1;
+}
+
+// A custom duck-head life icon (cream face, orange bill, brown hat).
+function drawLifeDuckIcon(cx, cy, alive, size) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  const s = size / 60;
+  if (!alive) ctx.globalAlpha = 0.28;
+
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.4)';
+  ctx.shadowBlur = 6;
+  ctx.shadowOffsetY = 3;
+
+  // Face
+  ctx.fillStyle = alive ? '#FFE9A8' : '#9aa0a6';
+  ctx.beginPath();
+  ctx.arc(0, 2 * s, 17 * s, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+
+  // Bill
+  ctx.fillStyle = alive ? '#FF8C1A' : '#777';
+  ctx.beginPath();
+  ctx.ellipse(0, 10 * s, 10 * s, 5 * s, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Hat brim + crown (matches the player's hat)
+  ctx.fillStyle = alive ? '#8B4513' : '#5a5a5a';
+  ctx.beginPath();
+  ctx.ellipse(0, -6 * s, 20 * s, 5.5 * s, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(-11 * s, -8 * s);
+  ctx.quadraticCurveTo(-13 * s, -22 * s, 0, -22 * s);
+  ctx.quadraticCurveTo(13 * s, -22 * s, 11 * s, -8 * s);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = alive ? '#6d3410' : '#444';
+  ctx.fillRect(-11 * s, -9 * s, 22 * s, 3 * s);
+
+  // Eyes
+  ctx.fillStyle = alive ? '#2a2a2a' : '#555';
+  ctx.beginPath();
+  ctx.arc(-6 * s, 1 * s, 2 * s, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(6 * s, 1 * s, 2 * s, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+// A single golden bullet-cartridge pip for the Ammo panel.
+function drawBulletPip(cx, cy, w, h, active) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  const tipH = h * 0.32, bodyH = h - tipH;
+
+  const grad = ctx.createLinearGradient(0, -h / 2, 0, h / 2);
+  if (active) {
+    grad.addColorStop(0, '#FFE16A');
+    grad.addColorStop(0.55, '#FFC62A');
+    grad.addColorStop(1, '#B8860B');
+  } else {
+    grad.addColorStop(0, '#565c63');
+    grad.addColorStop(1, '#2a2d31');
+  }
+  ctx.fillStyle = grad;
+  roundRectPath(-w / 2, -h / 2 + tipH, w, bodyH, 2);
+  ctx.fill();
+  ctx.strokeStyle = active ? '#7A5510' : '#111';
+  ctx.lineWidth = 1;
+  roundRectPath(-w / 2, -h / 2 + tipH, w, bodyH, 2);
+  ctx.stroke();
+
+  ctx.fillStyle = active ? '#FFF4B0' : '#6b6f74';
+  ctx.beginPath();
+  ctx.moveTo(-w * 0.35, -h / 2 + tipH);
+  ctx.lineTo(w * 0.35, -h / 2 + tipH);
+  ctx.lineTo(0, -h / 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawAmmoPips(cx, y, maxWidth) {
+  const n = MAG_SIZE;
+  const pipW = 13, pipH = 24;
+  const gap = (maxWidth - pipW * n) / (n - 1);
+  const totalW = pipW * n + gap * (n - 1);
+  let x = cx - totalW / 2 + pipW / 2;
+  for (let i = 0; i < n; i++) {
+    const active = !reloading && i < ammo;
+    drawBulletPip(x, y, pipW, pipH, active);
+    x += pipW + gap;
+  }
+}
+
+// Pause button, top-right — dark green/navy square with a two-bar icon.
+function drawPauseButton() {
+  const b = PAUSE_BTN;
+  drawHudPanel(b.x, b.y, b.w, b.h, 20);
+
+  // Green tint overlay to distinguish it from the navy score/ammo panels
+  ctx.save();
+  roundRectPath(b.x, b.y, b.w, b.h, 20);
+  ctx.clip();
+  const grad = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
+  grad.addColorStop(0, 'rgba(36, 61, 29, 0.85)');
+  grad.addColorStop(1, 'rgba(16, 34, 15, 0.9)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(b.x, b.y, b.w, b.h);
+  ctx.restore();
+  ctx.strokeStyle = '#65752D';
+  ctx.lineWidth = 1.5;
+  roundRectPath(b.x + 2, b.y + 2, b.w - 4, b.h - 4, 18);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+  const barW = b.w * 0.15, barH = b.h * 0.4, gap = b.w * 0.14;
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 212, 71, 0.4)';
+  ctx.shadowBlur = 6;
+  ctx.fillStyle = '#FFD447';
+  roundRectPath(cx - gap / 2 - barW, cy - barH / 2, barW, barH, 3);
+  ctx.fill();
+  roundRectPath(cx + gap / 2, cy - barH / 2, barW, barH, 3);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD(dt) {
+  const panelY = 20, panelH = 95, panelR = 18;
+
+  // ----- SCORE -----
+  const scoreX = 26, scoreW = 205;
+  drawHudPanel(scoreX, panelY, scoreW, panelH, panelR);
+  drawHudValue(scoreX + scoreW / 2, panelY + 27, panelY + 68, 'SCORE', String(score).padStart(6, '0'));
+
+  // ----- LEVEL -----
+  const levelX = scoreX + scoreW + 16, levelW = 135;
+  drawHudPanel(levelX, panelY, levelW, panelH, panelR);
+  drawHudValue(levelX + levelW / 2, panelY + 27, panelY + 68, 'LEVEL', String(level).padStart(2, '0'));
+
+  // ----- LIVES (duck-head icons), top-center -----
+  const lifeSize = 58, lifeGap = 10;
+  const livesTotalW = lifeSize * 3 + lifeGap * 2;
+  const livesStartX = BASE_W / 2 - livesTotalW / 2 + lifeSize / 2;
+  const livesCY = panelY + lifeSize / 2 + 4;
+  for (let i = 0; i < 3; i++) {
+    drawLifeDuckIcon(livesStartX + i * (lifeSize + lifeGap), livesCY, i < lives, lifeSize);
+  }
+
+  // ----- AMMO -----
+  const ammoW = 245;
+  const ammoX = PAUSE_BTN.x - 14 - ammoW;
+  drawHudPanel(ammoX, panelY, ammoW, panelH, panelR);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '800 22px "Baloo 2", "Fredoka One", cursive';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+  ctx.shadowBlur = 2;
+  ctx.shadowOffsetY = 2;
+  ctx.fillStyle = '#FFD84A';
+  ctx.fillText('AMMO', ammoX + ammoW / 2, panelY + 27);
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  drawAmmoPips(ammoX + ammoW / 2, panelY + 65, ammoW - 30);
+  if (reloading) {
+    const blink = 0.45 + 0.35 * Math.sin(performance.now() / 130);
+    ctx.globalAlpha = blink;
+    ctx.font = '700 12px "Nunito", sans-serif';
+    ctx.fillStyle = '#FFE7A2';
+    ctx.fillText('RELOADING…', ammoX + ammoW / 2, panelY + 65);
+    ctx.globalAlpha = 1;
+  }
+
+  // ----- PAUSE button -----
+  drawPauseButton();
+
+  // Level-up message
+  if (levelUpMsg > 0) {
+    levelUpMsg -= dt;
+    const a = Math.min(1, levelUpMsg / 0.4);
+    ctx.globalAlpha = a;
+
+    const cardW = 300, cardH = 70;
+    const cardX = BASE_W / 2 - cardW / 2, cardY = BASE_H / 2 - 80;
+    drawHudPanel(cardX, cardY, cardW, cardH, 16);
+
+    ctx.font = '900 26px "Baloo 2", "Fredoka One", cursive';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#FFD84A';
+    ctx.fillText(`LEVEL ${level}`, BASE_W / 2, cardY + 28);
+    ctx.font = '700 15px "Nunito", sans-serif';
+    ctx.fillStyle = '#FFE7A2';
+    ctx.fillText('New ducks incoming!', BASE_W / 2, cardY + 52);
+
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ============================================================
+//  MENU SCREEN
+// ============================================================
+
+let menuPulse = 0;
+
+// Helper: draw a rounded rect path
+function roundRectPath(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+}
+
+// Helper: draw text with stroke outline
+function strokeText(text, x, y, fillColor, strokeColor, strokeW) {
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = strokeW;
+  ctx.lineJoin = 'round';
+  ctx.strokeText(text, x, y);
+  ctx.fillStyle = fillColor;
+  ctx.fillText(text, x, y);
+  ctx.lineWidth = 1;
+}
+
+// ------------------------------------------------------------
+// Arcade-style icon helpers (hand-drawn, no emoji) shared by the
+// Start Game button and the How To Play panel.
+// ------------------------------------------------------------
+
+// Crosshair / target reticle: ring + 4 outward ticks + center dot.
+// Drawn as a dark-gold outline pass then a cream pass on top.
+function drawCrosshairIcon(cx, cy, r) {
+  const ringR = r * 0.5;
+  const tickInner = r * 0.62;
+  const tickOuter = r * 0.98;
+  const dotR = Math.max(1.6, r * 0.11);
+
+  function strokeAll(color, lw) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+    const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+    for (const [dx, dy] of dirs) {
+      ctx.beginPath();
+      ctx.moveTo(cx + dx * tickInner, cy + dy * tickInner);
+      ctx.lineTo(cx + dx * tickOuter, cy + dy * tickOuter);
+      ctx.stroke();
+    }
+  }
+  strokeAll('#8A5A16', Math.max(2.5, r * 0.24));
+  strokeAll('#FFF4D2', Math.max(1.4, r * 0.13));
+
+  ctx.fillStyle = '#8A5A16';
+  ctx.beginPath();
+  ctx.arc(cx, cy, dotR + 1.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#FFF4D2';
+  ctx.beginPath();
+  ctx.arc(cx, cy, dotR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = 1;
+}
+
+// Gear / cog: 8-tooth polygon with a punched-out center hole.
+function drawGearIcon(cx, cy, r, color) {
+  const teeth = 8;
+  const outerR = r;
+  const rootR = r * 0.66;
+  const holeR = r * 0.32;
+  const toothAngle = (Math.PI * 2) / teeth;
+  const tipHalf = toothAngle * 0.19;
+  const baseHalf = toothAngle * 0.36;
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+  ctx.shadowBlur = 3;
+  ctx.shadowOffsetY = 1.5;
+
+  ctx.beginPath();
+  for (let i = 0; i < teeth; i++) {
+    const c = i * toothAngle;
+    const a0 = c - baseHalf, a1 = c - tipHalf, a2 = c + tipHalf, a3 = c + baseHalf;
+    const p0 = [cx + Math.cos(a0) * rootR, cy + Math.sin(a0) * rootR];
+    const p1 = [cx + Math.cos(a1) * outerR, cy + Math.sin(a1) * outerR];
+    const p2 = [cx + Math.cos(a2) * outerR, cy + Math.sin(a2) * outerR];
+    const p3 = [cx + Math.cos(a3) * rootR, cy + Math.sin(a3) * rootR];
+    if (i === 0) ctx.moveTo(p0[0], p0[1]); else ctx.lineTo(p0[0], p0[1]);
+    ctx.lineTo(p1[0], p1[1]);
+    ctx.lineTo(p2[0], p2[1]);
+    ctx.lineTo(p3[0], p3[1]);
+  }
+  ctx.closePath();
+  ctx.moveTo(cx + holeR, cy);
+  ctx.arc(cx, cy, holeR, 0, Math.PI * 2, true);
+  ctx.closePath();
+
+  ctx.fillStyle = color;
+  ctx.fill('evenodd');
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Trophy: cup bowl + handles + base, scaled from a unit size.
+function drawTrophyIcon(cx, cy, size, color) {
+  const s = size / 24; // unit scale (matches a 24px-tall reference glyph)
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+  ctx.shadowBlur = 3;
+  ctx.shadowOffsetY = 1.5;
+  ctx.fillStyle = color;
+
+  // Cup bowl — wide flat top, sides curve inward to a narrow flat bottom
+  ctx.beginPath();
+  ctx.moveTo(cx - 8 * s, cy - 10 * s);
+  ctx.lineTo(cx + 8 * s, cy - 10 * s);
+  ctx.quadraticCurveTo(cx + 8 * s, cy - 2.5 * s, cx + 3 * s, cy - 1 * s);
+  ctx.lineTo(cx - 3 * s, cy - 1 * s);
+  ctx.quadraticCurveTo(cx - 8 * s, cy - 2.5 * s, cx - 8 * s, cy - 10 * s);
+  ctx.closePath();
+  ctx.fill();
+
+  // Stem + base
+  ctx.fillRect(cx - 2.5 * s, cy - 1 * s, 5 * s, 4 * s);
+  ctx.fillRect(cx - 7 * s, cy + 3 * s, 14 * s, 2.6 * s);
+  ctx.fillRect(cx - 9 * s, cy + 5.6 * s, 18 * s, 2.6 * s);
+
+  // Handles
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.2 * s;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(cx - 9.5 * s, cy - 5 * s, 4.5 * s, -0.3, 1.35);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx + 9.5 * s, cy - 5 * s, 4.5 * s, Math.PI - 1.35, Math.PI + 0.3);
+  ctx.stroke();
+  ctx.restore();
+  ctx.lineWidth = 1;
+}
+
+// Single arcade key-cap with an arrow glyph — used for the MOVE d-pad.
+function drawKeyCap(cx, cy, size, arrow) {
+  const half = size / 2;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+  ctx.shadowBlur = 2;
+  ctx.shadowOffsetY = 1.5;
+  ctx.fillStyle = '#16240D';
+  roundRectPath(cx - half, cy - half, size, size, 5);
+  ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+
+  ctx.strokeStyle = '#C8A83F';
+  ctx.lineWidth = 1.3;
+  roundRectPath(cx - half, cy - half, size, size, 5);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  ctx.fillStyle = '#FFF3CF';
+  ctx.font = `${Math.round(size * 0.5)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const glyph = { up: '▲', down: '▼', left: '◀', right: '▶' }[arrow];
+  ctx.fillText(glyph, cx, cy + 1);
+  ctx.restore();
+}
+
+// ------------------------------------------------------------
+// "Golden HUD badge" icons for the bottom feature strip — richer,
+// glowing, gradient-filled versions distinct from the cream button icons.
+// ------------------------------------------------------------
+
+function drawFeatureCrosshair(cx, cy, r) {
+  const grad = ctx.createLinearGradient(cx, cy - r, cx, cy + r);
+  grad.addColorStop(0, '#FFE16A');
+  grad.addColorStop(0.5, '#FFD34A');
+  grad.addColorStop(1, '#DFAE22');
+
+  const ringR = r * 0.52, tickInner = r * 0.64, tickOuter = r * 0.98;
+
+  function strokeAll(style, lw) {
+    ctx.strokeStyle = style;
+    ctx.lineWidth = lw;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+    const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+    for (const [dx, dy] of dirs) {
+      ctx.beginPath();
+      ctx.moveTo(cx + dx * tickInner, cy + dy * tickInner);
+      ctx.lineTo(cx + dx * tickOuter, cy + dy * tickOuter);
+      ctx.stroke();
+    }
+  }
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 190, 40, 0.35)';
+  ctx.shadowBlur = 12;
+  strokeAll('#7A5510', r * 0.26);
+  strokeAll(grad, r * 0.15);
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = r * 0.1;
+  ctx.beginPath();
+  ctx.arc(cx, cy, ringR * 0.5, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = '#7A5510';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.12 + 1.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#FFE16A';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.12, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  ctx.lineWidth = 1;
+}
+
+function drawFeatureShield(cx, cy, size) {
+  const w = size * 0.66, h = size;
+  const top = cy - h / 2, bottom = cy + h / 2;
+  const left = cx - w / 2, right = cx + w / 2;
+
+  function shieldPath(inset) {
+    const l = left + inset, r = right - inset, t = top + inset, b = bottom - inset;
+    const midY = t + (b - t) * 0.52;
+    const cr = (r - l) * 0.14; // top corner rounding
+    ctx.beginPath();
+    ctx.moveTo(l + cr, t);
+    ctx.lineTo(r - cr, t);
+    ctx.quadraticCurveTo(r, t, r, t + cr);
+    ctx.lineTo(r, midY);
+    ctx.quadraticCurveTo(r, midY + (b - midY) * 0.6, cx, b);
+    ctx.quadraticCurveTo(l, midY + (b - midY) * 0.6, l, midY);
+    ctx.lineTo(l, t + cr);
+    ctx.quadraticCurveTo(l, t, l + cr, t);
+    ctx.closePath();
+  }
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 190, 40, 0.35)';
+  ctx.shadowBlur = 12;
+
+  shieldPath(-1.5);
+  ctx.fillStyle = '#4B3508';
+  ctx.fill();
+
+  const grad = ctx.createLinearGradient(cx, top, cx, bottom);
+  grad.addColorStop(0, '#FFE16A');
+  grad.addColorStop(0.5, '#E6B52C');
+  grad.addColorStop(1, '#9A680E');
+  shieldPath(1.5);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Glossy shine, clipped to the shield silhouette
+  ctx.save();
+  shieldPath(2);
+  ctx.clip();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+  ctx.beginPath();
+  ctx.ellipse(cx - w * 0.14, top + h * 0.24, w * 0.34, h * 0.2, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  shieldPath(3);
+  ctx.strokeStyle = '#4B3508';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.restore();
+  ctx.lineWidth = 1;
+}
+
+function drawFeatureStarLaurel(cx, cy, size) {
+  const starR = size * 0.4;
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 190, 40, 0.35)';
+  ctx.shadowBlur = 12;
+
+  // Laurel branches, mirrored either side, drawn behind the star
+  function laurel(dir) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(dir, 1);
+    ctx.strokeStyle = '#DFAE22';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(size * 0.08, size * 0.4);
+    ctx.quadraticCurveTo(size * 0.5, size * 0.36, size * 0.44, -size * 0.28);
+    ctx.stroke();
+    const leafCount = 5;
+    for (let i = 0; i < leafCount; i++) {
+      const t = i / (leafCount - 1);
+      const lx = size * 0.08 + (size * 0.44 - size * 0.08) * t;
+      const ly = size * 0.4 + (-size * 0.28 - size * 0.4) * t;
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(-0.6 + t * 1.1);
+      ctx.fillStyle = i % 2 === 0 ? '#FFD447' : '#E4B32D';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, size * 0.1, size * 0.05, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+  laurel(-1);
+  laurel(1);
+
+  function starPath(r) {
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const ang = (Math.PI / 5) * i - Math.PI / 2;
+      const rad = i % 2 === 0 ? r : r * 0.42;
+      const x = cx + Math.cos(ang) * rad, y = cy + Math.sin(ang) * rad;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+  starPath(starR + 2);
+  ctx.fillStyle = '#8B5D0B';
+  ctx.fill();
+
+  const grad = ctx.createRadialGradient(cx, cy - starR * 0.3, starR * 0.15, cx, cy, starR);
+  grad.addColorStop(0, '#FFF0A5');
+  grad.addColorStop(0.5, '#FFD447');
+  grad.addColorStop(1, '#E4B32D');
+  starPath(starR);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawMenu(dt) {
+  menuPulse += dt * 2.5;
+
+  // --- Background image (cover the full canvas) ---
+  if (menuBgLoaded) {
+    const imgRatio = menuBgImg.width / menuBgImg.height;
+    const canvasRatio = BASE_W / BASE_H;
+    let sx = 0, sy = 0, sw = menuBgImg.width, sh = menuBgImg.height;
+    if (imgRatio > canvasRatio) {
+      sw = menuBgImg.height * canvasRatio;
+      sx = (menuBgImg.width - sw) / 2;
+    } else {
+      sh = menuBgImg.width / canvasRatio;
+      sy = (menuBgImg.height - sh) / 2;
+    }
+    ctx.drawImage(menuBgImg, sx, sy, sw, sh, 0, 0, BASE_W, BASE_H);
+  }
+
+  // Slight dark overlay on the left for readability
+  const overlayGrad = ctx.createLinearGradient(0, 0, BASE_W * 0.65, 0);
+  overlayGrad.addColorStop(0, 'rgba(0, 0, 0, 0.50)');
+  overlayGrad.addColorStop(0.7, 'rgba(0, 0, 0, 0.25)');
+  overlayGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = overlayGrad;
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+
+  // Shared layout constants for the Start Game button and everything
+  // aligned to it (description text, wheat ornaments, button card, etc.)
+  const btnX = 55, btnY = 330, btnW = 460, btnH = 96;
+
+  // ===== TITLE: logo image (replaces the drawn "DUCK DEFENDER" text) =====
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+
+  if (menuLogoLoaded) {
+    const logoW = 375;
+    const logoH = logoW * (menuLogoImg.height / menuLogoImg.width);
+    const logoX = btnX + (btnW - logoW) / 2, logoY = 10;
+    ctx.drawImage(menuLogoImg, logoX, logoY, logoW, logoH);
+  }
+
+  // Description text — centered, bold, flanked by wheat-sprig ornaments,
+  // with a small decorative divider below (matches the logo card's style).
+  const descCX = btnX + btnW / 2;
+  const descY1 = 278, descY2 = 304;
+
+  ctx.textAlign = 'center';
+  ctx.font = '900 21px "Nunito", sans-serif';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+  ctx.shadowBlur = 5;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.97)';
+  ctx.fillText('Defend the farm from the falling ducks!', descCX, descY1);
+  ctx.fillText('How long can you survive?', descCX, descY2);
+  ctx.shadowBlur = 0;
+
+  // Wheat-sprig ornaments flanking the text
+  ctx.font = '24px sans-serif';
+  ctx.globalAlpha = 0.85;
+  ctx.fillText('🌾', descCX - 165, descY1 + 8);
+  ctx.save();
+  ctx.translate(descCX + 165, descY1 + 8);
+  ctx.scale(-1, 1);
+  ctx.fillText('🌾', 0, 0);
+  ctx.restore();
+  ctx.globalAlpha = 1;
+
+  // Decorative divider below the description
+  const descDividerY = descY2 + 22;
+  ctx.strokeStyle = 'rgba(220, 200, 150, 0.5)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(descCX - 90, descDividerY); ctx.lineTo(descCX - 14, descDividerY);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(descCX + 14, descDividerY); ctx.lineTo(descCX + 90, descDividerY);
+  ctx.stroke();
+  ctx.font = '13px sans-serif';
+  ctx.fillText('🍃', descCX, descDividerY + 4);
+
+  ctx.textAlign = 'left';
+
+  // ===== START GAME BUTTON (premium cartoon-arcade gold button) =====
+  // No enclosing card here — the button, the two green buttons and the
+  // How To Play panel each sit directly over the background, per spec.
+  const arcadeFont = '"Baloo 2", "Fredoka One", cursive';
+  const hoverStart = menuMouseX >= btnX - 4 && menuMouseX <= btnX + btnW + 4 &&
+                      menuMouseY >= btnY - 4 && menuMouseY <= btnY + btnH + 4;
+  const startOffsetY = hoverStart ? -2 : 0;
+  const pulse = 1.0 + Math.sin(menuPulse * 2) * 0.015;
+
+  ctx.save();
+  ctx.translate(btnX + btnW / 2, btnY + btnH / 2 + startOffsetY);
+  ctx.scale(pulse, pulse);
+  ctx.translate(-(btnX + btnW / 2), -(btnY + btnH / 2));
+
+  const btnR = 30;
+
+  // Shadow: hard 3D lip + soft blur beneath, both cast by one fill
+  ctx.save();
+  ctx.shadowColor = hoverStart ? 'rgba(0, 0, 0, 0.55)' : 'rgba(0, 0, 0, 0.45)';
+  ctx.shadowBlur = hoverStart ? 22 : 18;
+  ctx.shadowOffsetY = 4;
+  ctx.fillStyle = '#16200B';
+  roundRectPath(btnX, btnY + 7, btnW, btnH, btnR);
+  ctx.fill();
+  ctx.restore();
+
+  // Main button gradient (golden, 4 stops per spec)
+  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+  if (hoverStart) {
+    btnGrad.addColorStop(0, '#FFE466');
+    btnGrad.addColorStop(0.35, '#FFD03D');
+    btnGrad.addColorStop(0.65, '#FFC020');
+    btnGrad.addColorStop(1, '#FF9A15');
+  } else {
+    btnGrad.addColorStop(0, '#FFD83D');
+    btnGrad.addColorStop(0.35, '#FFC21C');
+    btnGrad.addColorStop(0.65, '#FFB000');
+    btnGrad.addColorStop(1, '#F58A0A');
+  }
+  ctx.fillStyle = btnGrad;
+  roundRectPath(btnX, btnY, btnW, btnH, btnR);
+  ctx.fill();
+
+  // Gloss highlight — subtle, upper portion only
+  const gloss = ctx.createLinearGradient(btnX, btnY + 5, btnX, btnY + btnH * 0.42);
+  gloss.addColorStop(0, 'rgba(255, 250, 235, 0.38)');
+  gloss.addColorStop(1, 'rgba(255, 250, 235, 0)');
+  ctx.fillStyle = gloss;
+  roundRectPath(btnX + 12, btnY + 6, btnW - 24, btnH * 0.36, 22);
+  ctx.fill();
+
+  // Multi-layer border: dark outer -> bright gold -> cream inner highlight
+  ctx.strokeStyle = '#20120A';
+  ctx.lineWidth = 4;
+  roundRectPath(btnX, btnY, btnW, btnH, btnR);
+  ctx.stroke();
+  ctx.strokeStyle = '#FFD83D';
+  ctx.lineWidth = 3;
+  roundRectPath(btnX + 3, btnY + 3, btnW - 6, btnH - 6, btnR - 3);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255, 243, 207, 0.85)';
+  ctx.lineWidth = 1.6;
+  roundRectPath(btnX + 6, btnY + 6, btnW - 12, btnH - 12, btnR - 6);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // Icon + label as one horizontally-centered group
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = '800 36px ' + arcadeFont;
+  const startLabel = 'START GAME';
+  const startTextW = ctx.measureText(startLabel).width;
+  const startIconR = 25;
+  const startGap = 24;
+  const startGroupW = startIconR * 2 + startGap + startTextW;
+  const startGroupX0 = btnX + btnW / 2 - startGroupW / 2;
+  const startIconCX = startGroupX0 + startIconR;
+  const startIconCY = btnY + btnH / 2;
+  drawCrosshairIcon(startIconCX, startIconCY, startIconR);
+
+  const startTextX = startGroupX0 + startIconR * 2 + startGap;
+  ctx.fillStyle = 'rgba(255, 243, 207, 0.6)';
+  ctx.fillText(startLabel, startTextX + 1, startIconCY + 2);
+  ctx.fillStyle = '#17180E';
+  ctx.fillText(startLabel, startTextX, startIconCY);
+
+  ctx.restore();
+
+  // ===== SETTINGS & HIGH SCORE BUTTONS (dark forest-green, arcade style) =====
+  const secGap = 16, secH = 60;
+  const secW = (btnW - secGap) / 2;
+  const secY = btnY + btnH + 16;
+
+  function drawSecondaryBtn(gx, gy, gw, gh, label, iconType, hovered) {
+    const offY = hovered ? -1 : 0;
+    ctx.save();
+    ctx.translate(0, offY);
+
+    const r = 21;
+
+    // Shadow (hard lip + soft blur)
+    ctx.save();
+    ctx.shadowColor = hovered ? 'rgba(0, 0, 0, 0.5)' : 'rgba(0, 0, 0, 0.4)';
+    ctx.shadowBlur = hovered ? 14 : 12;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = '#091006';
+    roundRectPath(gx, gy + 5, gw, gh, r);
+    ctx.fill();
+    ctx.restore();
+
+    // Background gradient (forest green, 3 stops)
+    const gGrad = ctx.createLinearGradient(gx, gy, gx, gy + gh);
+    if (hovered) {
+      gGrad.addColorStop(0, '#3E5C1B');
+      gGrad.addColorStop(0.5, '#2E4718');
+      gGrad.addColorStop(1, '#182C0F');
+    } else {
+      gGrad.addColorStop(0, '#344C16');
+      gGrad.addColorStop(0.5, '#263B13');
+      gGrad.addColorStop(1, '#14240D');
+    }
+    ctx.fillStyle = gGrad;
+    roundRectPath(gx, gy, gw, gh, r);
+    ctx.fill();
+
+    // Top highlight
+    const gHL = ctx.createLinearGradient(gx, gy, gx, gy + gh * 0.4);
+    gHL.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
+    gHL.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = gHL;
+    roundRectPath(gx + 3, gy + 2, gw - 6, gh * 0.4, r - 4);
+    ctx.fill();
+
+    // Multi-layer border: dark outer -> olive -> faint inner highlight
+    ctx.strokeStyle = '#0A1007';
+    ctx.lineWidth = 3;
+    roundRectPath(gx, gy, gw, gh, r);
+    ctx.stroke();
+    ctx.strokeStyle = hovered ? '#8AA33F' : '#65752D';
+    ctx.lineWidth = 2;
+    roundRectPath(gx + 2, gy + 2, gw - 4, gh - 4, r - 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
+    ctx.lineWidth = 1;
+    roundRectPath(gx + 4, gy + 4, gw - 8, gh - 8, r - 4);
+    ctx.stroke();
+
+    // Icon + label grouped and centered within the button
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = '800 19px ' + arcadeFont;
+    const textW = ctx.measureText(label).width;
+    const iconSize = 30;
+    const gap = 12;
+    const groupW = iconSize + gap + textW;
+    const groupX0 = gx + gw / 2 - groupW / 2;
+    const iconCX = groupX0 + iconSize / 2;
+    const iconCY = gy + gh / 2;
+
+    if (iconType === 'gear') drawGearIcon(iconCX, iconCY, iconSize / 2, '#FFF4D2');
+    else if (iconType === 'trophy') drawTrophyIcon(iconCX, iconCY, iconSize, '#FFF4D2');
+
+    const textX = groupX0 + iconSize + gap;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.4)';
+    ctx.shadowBlur = 2;
+    ctx.shadowOffsetY = 1;
+    ctx.fillStyle = '#FFF4D0';
+    ctx.fillText(label, textX, iconCY + 1);
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+
+    ctx.restore();
+  }
+
+  const hoverSettings = menuMouseX >= btnX && menuMouseX <= btnX + secW &&
+                         menuMouseY >= secY && menuMouseY <= secY + secH;
+  const hoverHighScore = menuMouseX >= btnX + secW + secGap && menuMouseX <= btnX + secW + secGap + secW &&
+                          menuMouseY >= secY && menuMouseY <= secY + secH;
+
+  drawSecondaryBtn(btnX, secY, secW, secH, 'SETTINGS', 'gear', hoverSettings);
+  drawSecondaryBtn(btnX + secW + secGap, secY, secW, secH, 'HIGH SCORE', 'trophy', hoverHighScore);
+
+  // ===== HOW TO PLAY PANEL =====
+  const howX = btnX, howW = btnW, howH = 104;
+  const howY = secY + secH + 16;
+  const howR = 22;
+
+  // Panel background (dark green gradient, subtle blurred drop shadow)
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+  ctx.shadowBlur = 14;
+  ctx.shadowOffsetY = 5;
+  const howGrad = ctx.createLinearGradient(howX, howY, howX, howY + howH);
+  howGrad.addColorStop(0, 'rgba(20, 34, 14, 0.95)');
+  howGrad.addColorStop(1, 'rgba(8, 18, 10, 0.97)');
+  ctx.fillStyle = howGrad;
+  roundRectPath(howX, howY, howW, howH, howR);
+  ctx.fill();
+  ctx.restore();
+
+  // Multi-layer border
+  ctx.strokeStyle = '#101A0B';
+  ctx.lineWidth = 2;
+  roundRectPath(howX, howY, howW, howH, howR);
+  ctx.stroke();
+  ctx.strokeStyle = '#59652C';
+  ctx.lineWidth = 1.5;
+  roundRectPath(howX + 2, howY + 2, howW - 4, howH - 4, howR - 2);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+  ctx.lineWidth = 1;
+  roundRectPath(howX + 4, howY + 4, howW - 8, howH - 8, howR - 4);
+  ctx.stroke();
+
+  // Title: "HOW TO PLAY" with flanking lines + small gold dots
+  const howCX = howX + howW / 2;
+  const titleY = howY + 22;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '800 18px ' + arcadeFont;
+  const titleText = 'HOW TO PLAY';
+  const titleW = ctx.measureText(titleText).width;
+
+  ctx.strokeStyle = 'rgba(200, 168, 63, 0.5)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(howX + 26, titleY); ctx.lineTo(howCX - titleW / 2 - 16, titleY);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(howCX + titleW / 2 + 16, titleY); ctx.lineTo(howX + howW - 26, titleY);
+  ctx.stroke();
+  ctx.fillStyle = '#FFD85A';
+  ctx.beginPath(); ctx.arc(howCX - titleW / 2 - 10, titleY, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(howCX + titleW / 2 + 10, titleY, 2.5, 0, Math.PI * 2); ctx.fill();
+
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+  ctx.shadowBlur = 3;
+  ctx.shadowOffsetY = 1;
+  ctx.fillText(titleText, howCX, titleY);
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+
+  // Two-column instruction content, split by a thin vertical divider
+  const contentTop = titleY + 18;
+  const contentBottom = howY + howH - 14;
+  const contentCY = (contentTop + contentBottom) / 2;
+
+  ctx.strokeStyle = 'rgba(213, 182, 77, 0.55)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(howCX, contentCY - 27.5);
+  ctx.lineTo(howCX, contentCY + 27.5);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // --- MOVE (left column): plus-shaped d-pad of individual key caps ---
+  const keySize = 27, keyGap = 3;
+  const clusterH = keySize * 2 + keyGap;
+  const dpCX = howX + 26 + keySize * 1.5 + keyGap;
+  const dpUpCY = contentCY - clusterH / 2 + keySize / 2;
+  const dpRowCY = contentCY + clusterH / 2 - keySize / 2;
+  drawKeyCap(dpCX, dpUpCY, keySize, 'up');
+  drawKeyCap(dpCX - (keySize + keyGap), dpRowCY, keySize, 'left');
+  drawKeyCap(dpCX, dpRowCY, keySize, 'down');
+  drawKeyCap(dpCX + (keySize + keyGap), dpRowCY, keySize, 'right');
+
+  const moveTextX = dpCX + keySize * 1.5 + keyGap + 16;
+  ctx.textAlign = 'left';
+  ctx.font = '800 17px ' + arcadeFont;
+  ctx.fillStyle = '#FFE8A5';
+  ctx.fillText('MOVE', moveTextX, contentCY - 14);
+  ctx.font = '600 14px "Nunito", sans-serif';
+  ctx.fillStyle = '#FFD970';
+  ctx.fillText('A / D or', moveTextX, contentCY + 6);
+  ctx.fillText('← / →', moveTextX, contentCY + 22);
+
+  // --- SHOOT (right column): crosshair icon + label ---
+  const shootIconCX = howCX + 14 + 24;
+  drawCrosshairIcon(shootIconCX, contentCY, 21);
+
+  const shootTextX = shootIconCX + 21 + 16;
+  ctx.font = '800 18px ' + arcadeFont;
+  ctx.fillStyle = '#FFE8A5';
+  ctx.fillText('SHOOT', shootTextX, contentCY - 8);
+  ctx.font = '600 14px "Nunito", sans-serif';
+  ctx.fillStyle = '#FFD970';
+  ctx.fillText('SPACEBAR', shootTextX, contentCY + 12);
+
+  // ===== BOTTOM FEATURE STRIP — one continuous rounded arcade panel =====
+  const featureGapAbove = 14, featureMarginBottom = 12;
+  const barW = BASE_W * 0.8;
+  const barX = (BASE_W - barW) / 2;
+  const barY = howY + howH + featureGapAbove;
+  const barH = BASE_H - featureMarginBottom - barY;
+  const barR = 24;
+
+  // Background gradient + soft drop shadow
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.38)';
+  ctx.shadowBlur = 12;
+  ctx.shadowOffsetY = 5;
+  const barGrad = ctx.createLinearGradient(barX, barY, barX, barY + barH);
+  barGrad.addColorStop(0, '#263A18');
+  barGrad.addColorStop(0.5, '#172914');
+  barGrad.addColorStop(1, '#0C190D');
+  ctx.fillStyle = barGrad;
+  roundRectPath(barX, barY, barW, barH, barR);
+  ctx.fill();
+  ctx.restore();
+
+  // Inset top/bottom bevel highlight, clipped to the panel shape
+  ctx.save();
+  roundRectPath(barX, barY, barW, barH, barR);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(barX + barR, barY + 0.5); ctx.lineTo(barX + barW - barR, barY + 0.5);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)';
+  ctx.beginPath();
+  ctx.moveTo(barX + barR, barY + barH - 0.5); ctx.lineTo(barX + barW - barR, barY + barH - 0.5);
+  ctx.stroke();
+  ctx.restore();
+
+  // Multi-layer border: dark outer -> olive inner
+  ctx.strokeStyle = '#081108';
+  ctx.lineWidth = 2.5;
+  roundRectPath(barX, barY, barW, barH, barR);
+  ctx.stroke();
+  ctx.strokeStyle = '#56672B';
+  ctx.lineWidth = 1.5;
+  roundRectPath(barX + 2, barY + 2, barW - 4, barH - 4, barR - 2);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // Three feature blocks (icon + text side-by-side), split by thin gold separators
+  const features = [
+    { icon: 'crosshair', title: 'FAST ACTION', lines: ['Non-stop duck', 'shooting fun!'] },
+    { icon: 'shield', title: 'UPGRADE LEVELS', lines: ['Ducks get faster,', 'smarter, tougher!'] },
+    { icon: 'star', title: 'BEAT HIGH SCORES', lines: ['Challenge yourself', 'and your friends!'] },
+  ];
+
+  const colW = barW / 3;
+  const iconSize = Math.min(58, barH * 0.62);
+  const rowCY = barY + barH / 2;
+
+  for (let i = 0; i < features.length; i++) {
+    const colX = barX + colW * i;
+    const f = features[i];
+
+    if (i > 0) {
+      const sepH = Math.min(65, barH - 24);
+      ctx.save();
+      ctx.shadowColor = 'rgba(235, 190, 50, 0.25)';
+      ctx.shadowBlur = 4;
+      ctx.strokeStyle = 'rgba(215, 179, 56, 0.85)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(colX, rowCY - sepH / 2);
+      ctx.lineTo(colX, rowCY + sepH / 2);
+      ctx.stroke();
+      ctx.restore();
+      ctx.lineWidth = 1;
+    }
+
+    const iconCX = colX + 26 + iconSize / 2;
+    if (f.icon === 'crosshair') drawFeatureCrosshair(iconCX, rowCY, iconSize / 2);
+    else if (f.icon === 'shield') drawFeatureShield(iconCX, rowCY, iconSize);
+    else drawFeatureStarLaurel(iconCX, rowCY, iconSize);
+
+    const textX = iconCX + iconSize / 2 + 18;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+
+    ctx.font = '800 18px ' + arcadeFont;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+    ctx.shadowBlur = 2;
+    ctx.shadowOffsetY = 2;
+    ctx.fillStyle = '#FFD34A';
+    ctx.fillText(f.title, textX, rowCY - 10);
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+
+    ctx.font = '600 14px "Nunito", sans-serif';
+    ctx.fillStyle = '#FFE7A2';
+    ctx.fillText(f.lines[0], textX, rowCY + 9);
+    ctx.fillText(f.lines[1], textX, rowCY + 25);
+  }
+
+  // "or press SPACE" hint
+  const pa = 0.4 + Math.sin(menuPulse * 2.5) * 0.35;
+  ctx.globalAlpha = pa;
+  ctx.font = '700 13px "Nunito", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+  ctx.fillText('or press SPACE', btnX + btnW / 2, btnY + btnH + 2);
+  ctx.globalAlpha = 1;
+}
+
+// ============================================================
+//  PAUSE OVERLAY
+// ============================================================
+
+function drawPauseOverlay(dt) {
+  menuPulse += dt * 2.5;
+
+  ctx.fillStyle = 'rgba(6, 12, 10, 0.6)';
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+
+  const cx = BASE_W / 2, cy = BASE_H / 2;
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Two rounded bars, echoing the pause-button icon, above the title
+  const barW = 16, barH = 46, barGap = 16;
+  ctx.fillStyle = '#FFD447';
+  ctx.shadowColor = 'rgba(255, 212, 71, 0.5)';
+  ctx.shadowBlur = 14;
+  roundRectPath(cx - barGap / 2 - barW, cy - 118, barW, barH, 6);
+  ctx.fill();
+  roundRectPath(cx + barGap / 2, cy - 118, barW, barH, 6);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.font = '900 44px "Baloo 2", "Fredoka One", cursive';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';
+  ctx.lineWidth = 5;
+  ctx.strokeText('PAUSED', cx, cy - 30);
+  ctx.fillStyle = '#FFF3CF';
+  ctx.fillText('PAUSED', cx, cy - 30);
+  ctx.lineWidth = 1;
+
+  const pa = 0.45 + Math.sin(menuPulse) * 0.3;
+  ctx.globalAlpha = pa;
+  ctx.font = '700 16px "Nunito", sans-serif';
+  ctx.fillStyle = '#FFE7A2';
+  ctx.fillText('Press ESC or P to resume', cx, cy + 14);
+  ctx.globalAlpha = 1;
+}
+
+// ============================================================
+//  GAME OVER SCREEN
+// ============================================================
+
+function drawGameOver(dt) {
+  menuPulse += dt * 2.5;
+
+  // Dim overlay
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+
+  const cx = BASE_W / 2;
+  const cy = BASE_H / 2;
+
+  // Card
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+  const cardW = 460, cardH = 310;
+  const cardX = cx - cardW / 2, cardY = cy - cardH / 2;
+  ctx.beginPath();
+  ctx.roundRect(cardX, cardY, cardW, cardH, 20);
+  ctx.fill();
+  ctx.strokeStyle = '#e74c3c';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // Title
+  ctx.font = '900 44px "Fredoka One", cursive';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#e74c3c';
+  ctx.fillText('GAME OVER', cx, cardY + 55);
+
+  // Stats
+  ctx.font = '700 18px "Nunito", sans-serif';
+  ctx.fillStyle = '#555';
+  ctx.fillText(`FINAL SCORE: ${String(score).padStart(5, '0')}`, cx, cardY + 110);
+  ctx.fillText(`LEVEL REACHED: ${String(level).padStart(2, '0')}`, cx, cardY + 140);
+
+  ctx.font = '700 15px "Nunito", sans-serif';
+  ctx.fillStyle = '#999';
+  ctx.fillText('The ducks got away! 🦆', cx, cardY + 180);
+
+  // Restart button
+  const bx = cx - 110, by = cy + 70, bw = 220, bh = 50;
+  ctx.fillStyle = '#27ae60';
+  ctx.beginPath();
+  ctx.roundRect(bx, by, bw, bh, 12);
+  ctx.fill();
+
+  ctx.font = '900 20px "Fredoka One", cursive';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('PLAY AGAIN', cx, by + bh / 2 + 1);
+
+  // Hint
+  const pa = 0.4 + Math.sin(menuPulse) * 0.3;
+  ctx.globalAlpha = pa;
+  ctx.font = '600 13px "Nunito", sans-serif';
+  ctx.fillStyle = '#999';
+  ctx.fillText('or press SPACE', cx, by + bh + 24);
+  ctx.globalAlpha = 1;
+}
+
+// ============================================================
+//  GAME INIT & START
+// ============================================================
+
+function startGame() {
+  ensureAudio();
+  score = 0;
+  level = 1;
+  lives = 3;
+  enemySpeed = 1;
+  spawnRate = 1.2;
+  spawnTimer = 1.0;
+  shootCooldown = 0;
+  invulnTimer = 0;
+  screenFlash = 0;
+  levelUpMsg = 0;
+  ammo = MAG_SIZE;
+  reloading = false;
+  reloadTimer = 0;
+  player = createPlayer();
+  bullets = [];
+  enemies = [];
+  particles = [];
+  popups = [];
+  gameState = STATE.PLAYING;
+}
+
+function togglePause() {
+  if (gameState === STATE.PLAYING) {
+    statePrePause = STATE.PLAYING;
+    gameState = STATE.PAUSED;
+  } else if (gameState === STATE.PAUSED) {
+    gameState = statePrePause;
+    lastTime = performance.now(); // avoid a huge dt jump after the pause
+  }
+}
+
+function init() {
+  lastTime = performance.now();
+  gameState = STATE.MENU;
+  requestAnimationFrame(loop);
+}
+
+// ============================================================
+//  MAIN LOOP
+// ============================================================
+
+function loop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.05); // cap delta
+  lastTime = now;
+
+  // --- Background ---
+  if (gameState === STATE.MENU) {
+    // Menu draws its own background image
+    drawMenu(dt);
+  } else {
+    drawBackground();
+  }
+
+  // --- State-specific logic ---
+  if (gameState === STATE.MENU) {
+    // already drawn above
+  } else if (gameState === STATE.PLAYING) {
+    updatePlayer(dt);
+    updateAmmo(dt);
+    updateBullets(dt);
+    updateEnemies(dt);
+    checkCollisions();
+    checkLevel();
+    updateParticles(dt);
+    updatePopups(dt);
+
+    drawEnemies();
+    drawBullets();
+    drawPlayer();
+    drawParticles();
+    drawPopups();
+    drawCrosshair();
+    drawScreenFlash(dt);
+    drawHUD(dt);
+  } else if (gameState === STATE.PAUSED) {
+    // Frozen scene underneath (no updates)
+    drawEnemies();
+    drawBullets();
+    drawPlayer();
+    drawParticles();
+    drawPopups();
+    drawHUD(dt);
+    drawPauseOverlay(dt);
+  } else if (gameState === STATE.GAMEOVER) {
+    // Still draw the frozen scene underneath
+    drawEnemies();
+    drawBullets();
+    drawPlayer();
+    drawParticles();
+    drawHUD(dt);
+    drawGameOver(dt);
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// ============================================================
+//  BOOT
+// ============================================================
+
+init();
+</script>
+</body>
+</html>
